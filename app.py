@@ -2,12 +2,16 @@ import json
 import sqlite3
 import urllib.parse
 import urllib.request
+import email
+import uuid
 from http.server import ThreadingHTTPServer, SimpleHTTPRequestHandler
 from pathlib import Path
 from urllib.parse import urlparse
 
 ROOT = Path(__file__).parent
 DB = ROOT / "workbench.sqlite3"
+UPLOADS = ROOT / "library"
+UPLOADS.mkdir(exist_ok=True)
 
 PAPERS = [
     ("10.1093/jac/dkae001", "Carbapenem resistance in Pseudomonas aeruginosa is associated with a biofilm regulatory pathway", "Journal of Antimicrobial Chemotherapy", "铜绿假单胞菌", "耐药机制", "开放获取"),
@@ -60,6 +64,20 @@ class Handler(SimpleHTTPRequestHandler):
             doi = payload.get("doi", "").strip()
             if not doi: return self.send_json({"ok": False, "error": "缺少 DOI"})
             con = sqlite3.connect(DB); con.execute("INSERT OR IGNORE INTO papers(doi,title,journal,organism,topic,access_status) VALUES(?,?,?,?,?,?)", (doi, doi, "待补充", "未解析", "待解析", "待核验")); con.commit(); con.close(); return self.send_json({"ok": True, "doi": doi})
+        if path == "/api/upload":
+            content_type = self.headers.get("Content-Type", "")
+            if "multipart/form-data" not in content_type: return self.send_json({"ok": False, "error": "需要 multipart/form-data"})
+            length = int(self.headers.get("Content-Length", 0)); body = self.rfile.read(length)
+            message = email.message_from_bytes((f"Content-Type: {content_type}\r\nMIME-Version: 1.0\r\n\r\n").encode() + body)
+            saved = []
+            for part in message.walk():
+                filename = part.get_filename()
+                if filename and filename.lower().endswith(".pdf"):
+                    safe = Path(filename).name
+                    target = UPLOADS / f"{uuid.uuid4().hex[:8]}-{safe}"
+                    target.write_bytes(part.get_payload(decode=True) or b"")
+                    saved.append(str(target.relative_to(ROOT)))
+            return self.send_json({"ok": bool(saved), "files": saved, "message": "已导入，等待解析" if saved else "未找到 PDF 文件"})
         if path != "/api/notes": self.send_error(404); return
         length = int(self.headers.get("Content-Length", 0)); payload = json.loads(self.rfile.read(length) or b"{}")
         con = sqlite3.connect(DB); con.execute("INSERT INTO notes(doi,body) VALUES(?,?)", (payload.get("doi"), payload.get("body", ""))); con.commit(); con.close()
@@ -67,7 +85,7 @@ class Handler(SimpleHTTPRequestHandler):
 
     def send_json(self, payload):
         raw = json.dumps(payload, ensure_ascii=False).encode()
-        self.send_response(200); self.send_header("Content-Type", "application/json; charset=utf-8"); self.send_header("Content-Length", str(len(raw))); self.end_headers(); self.wfile.write(raw)
+        self.send_response(200); self.send_header("Content-Type", "application/json; charset=utf-8"); self.send_header("Access-Control-Allow-Origin", "*"); self.send_header("Content-Length", str(len(raw))); self.end_headers(); self.wfile.write(raw)
 
 if __name__ == "__main__":
     init_db(); print("微生物研究工作台: http://127.0.0.1:8765/outputs/index.html")
